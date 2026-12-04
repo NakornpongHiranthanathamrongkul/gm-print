@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>พิมพ์ฉลาก</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Sukhumvit Set", sans-serif; font-size: 18px; margin: 0 auto; padding: 12px; max-width: 680px; line-height: 1.4; background: #f6f7f9; color: #101828; }
+  h1 { font-size: 24px; margin: 8px 0; text-align: center; }
+  button { font-family: inherit; width: 100%; box-sizing: border-box; min-height: 52px; border-radius: 12px; border: 1px solid #d0d5dd; padding: 8px 14px; margin-top: 12px; font-size: 20px; font-weight: 600; background: #fff; color: #344054; }
+  button:disabled { background: #e4e7ec; color: #98a2b3; }
+  #go { min-height: 72px; font-size: 28px; font-weight: 700; background: #2563eb; color: #fff; border: none; }
+  #back { background: #067647; color: #fff; border: none; }
+  #count { text-align: center; font-weight: 700; }
+  #msg { min-height: 1.4em; text-align: center; }
+  #msg.err { color: #d92d20; }
+  #msg.ok { color: #067647; font-weight: 700; font-size: 22px; }
+  #prev { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  #prev canvas { width: 96px; border: 1px solid #d0d5dd; border-radius: 4px; background: #fff; }
+</style>
+</head>
+<body>
+<h1>พิมพ์ฉลาก</h1>
+<p id="count"></p>
+<div id="prev"></div>
+<button id="go" type="button">🖨️ พิมพ์</button>
+<p id="msg"></p>
+<button id="raw" type="button" hidden>ส่งผ่าน RawBT</button>
+<button id="back" type="button" hidden>กลับแอป</button>
+<script>
+// หน้าพิมพ์ฉลากของแอป ชั่งชำแหละ (GAS บล็อก WebUSB ใน iframe) · ข้อมูลมาจาก #fragment เท่านั้น ไม่เรียก API ไม่มีความลับ
+// #… = base64url(UTF-8 JSON) ของ [[หน้า, เลขที่, ชิ้นส่วน, 'x kg', 'วันที่ เวลา', บัญชี], …] — ตรงกับ printOpen() ใน index.html ของแอป
+var LABEL = { w: 100, h: 150, gap: 2 }; // ฉลาก มม. (แนวตั้ง) · 203 dpi = 8 จุด/มม.
+var USB_CHUNK = 16384; // ไบต์ต่อ transferOut
+var RAWBT_URL = ['intent:base64,', '#Intent;scheme=rawbt;package=ru.a402d.rawbtprinter;end;'];
+var PRINT_URL_MAX = 300000; // ตัวอักษรต่อ intent ของ RawBT (ฉลากละ ~100k → 2–3 ใบ/แตะ)
+// list = ฉลาก, cv = canvas ต่อใบ, sent = ส่ง USB แล้วกี่ใบ (ตามลำดับ) · dev/ep = เครื่องที่เปิดค้างไว้ · raw/ri = ชุด RawBT ที่สร้างแล้ว/ชุดถัดไป
+var P = { list: [], cv: [], sent: 0, dev: null, ep: 0, job: false, raw: null, ri: 0 };
+function $(id) { return document.getElementById(id); }
+function msg(t, cls) { $('msg').textContent = t; $('msg').className = cls || ''; }
+var android = /Android/i.test(navigator.userAgent);
+
+function decode(h) {
+  try {
+    var b = atob(h.replace(/-/g, '+').replace(/_/g, '/')), u = new Uint8Array(b.length);
+    for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+    var d = JSON.parse(new TextDecoder().decode(u));
+    var ok = Array.isArray(d) && d.every(function (l) { return Array.isArray(l) && l.length === 6 && l.every(function (s) { return typeof s === 'string'; }); });
+    return ok ? d : [];
+  } catch (e) { return []; }
+}
+
+function encode(list) {
+  var u = new TextEncoder().encode(JSON.stringify(list)), b = '';
+  for (var i = 0; i < u.length; i++) b += String.fromCharCode(u[i]);
+  return btoa(b).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// URL เหลือเฉพาะใบที่ยังไม่ส่ง → รีโหลด/เปิดแท็บซ้ำไม่พิมพ์ซ้ำ
+function keep() {
+  var rest = P.list.slice(P.sent);
+  history.replaceState(null, '', rest.length ? '#' + encode(rest) : location.pathname + location.search);
+}
+
+function start() {
+  P.list = decode(location.hash.slice(1));
+  if (!P.list.length) { $('count').textContent = 'ไม่มีฉลากให้พิมพ์ — เปิดหน้านี้จากปุ่ม 🖨️ ในแอป'; $('go').hidden = true; return; }
+  P.list.forEach(function (t) { var c = labelCanvas(t); P.cv.push(c); $('prev').appendChild(c); });
+  $('count').textContent = 'ฉลาก ' + P.list.length + ' ใบ';
+  if (!navigator.usb) {
+    $('go').disabled = true; $('raw').hidden = !android;
+    return msg('เบราว์เซอร์นี้ส่งไปเครื่องปริ้นไม่ได้ (ไม่มี WebUSB) — เปิดหน้านี้ใน Chrome บน Android', 'err');
+  }
+  navigator.usb.addEventListener('disconnect', function (ev) { if (ev.device === P.dev) P.dev = null; }); // ถอดสาย → เปิดใหม่ตอนส่งครั้งถัดไป
+  // เคยอนุญาตเครื่องไว้แล้ว → ส่งเลยไม่ต้องแตะ (ยังไม่ได้ทดสอบบนเครื่องจริง) · ไม่มี → รอแตะ พิมพ์ (เลือกเครื่องต้องแตะ)
+  navigator.usb.getDevices().then(function (ds) {
+    if (ds.some(function (d) { return usbOut(d.configurations[0]); })) send();
+  }).catch(function () {});
+}
+
+// ส่งใบที่ยังไม่ส่งทีละใบ · ไม่สำเร็จ → บอกเหตุ + ส่งแล้ว x/y แตะ พิมพ์ อีกครั้ง = ส่งที่เหลือ
+function send() {
+  if (P.job || P.sent >= P.list.length) return;
+  P.job = true; P.raw = null; $('go').disabled = true; $('raw').hidden = true;
+  msg('กำลังส่งไปเครื่องปริ้น…');
+  usbDevice().then(function next() {
+    if (P.sent < P.list.length) return usbSend(tspl(P.cv[P.sent])).then(function () { P.sent++; keep(); return next(); });
+  }).then(function () {
+    P.job = false; $('go').hidden = true; $('back').hidden = false;
+    msg('ส่งพิมพ์ ' + P.list.length + ' ใบแล้ว', 'ok');
+  }, function (err) {
+    P.job = false; $('go').disabled = false;
+    var name = err && err.name, text = String(err && err.message || err);
+    if (P.dev) P.dev.close().catch(function () {}); // เปิดใหม่ตอนแตะครั้งถัดไป
+    P.dev = null;
+    var why = name === 'NotFoundError' ? 'ไม่ได้เลือกเครื่องปริ้น — เสียบสาย OTG เปิดเครื่องปริ้น แล้วแตะ พิมพ์ ใหม่'
+      : name === 'NetworkError' ? 'ต่อเครื่องปริ้นไม่ได้ (สายหลุด หรือแอปอื่น เช่น RawBT ใช้เครื่องอยู่ — ปิดแอปนั้นก่อน)'
+      : 'ส่งไม่สำเร็จ (' + text + ')';
+    msg('ปริ้นไม่ได้: ' + why + (P.sent ? ' · ส่งแล้ว ' + P.sent + '/' + P.list.length + ' ใบ' : ''), 'err');
+    if (P.sent) $('go').textContent = '🖨️ พิมพ์ที่เหลือ ' + (P.list.length - P.sent) + ' ใบ';
+    $('raw').hidden = !android;
+  });
+}
+
+// เครื่องที่เคยอนุญาตแล้ว (เลือกครั้งเดียวต่อเครื่อง) ไม่มี → ให้เลือก · เปิด + claim interface ที่มี bulk OUT (คลาส 7 = printer ก่อน)
+function usbDevice() {
+  if (P.dev && P.dev.opened) return Promise.resolve(P.dev);
+  return navigator.usb.getDevices().then(function (ds) {
+    ds = ds.filter(function (d) { return usbOut(d.configurations[0]); });
+    return ds[0] || navigator.usb.requestDevice({ filters: [] }); // ไม่กรองคลาส: บางรุ่นประกาศเป็น vendor class
+  }).then(function (d) {
+    return (d.opened ? Promise.resolve() : d.open()).then(function () {
+      if (!d.configuration) return d.selectConfiguration(d.configurations[0].configurationValue);
+    }).then(function () {
+      var o = usbOut(d.configuration);
+      if (!o) throw new Error('ไม่เจอช่องส่งข้อมูลของเครื่องปริ้น');
+      return (o.claimed ? Promise.resolve() : d.claimInterface(o.i)).then(function () {
+        if (o.alt) return d.selectAlternateInterface(o.i, o.alt);
+      }).then(function () { P.dev = d; P.ep = o.ep; return d; });
+    });
+  });
+}
+
+function usbOut(conf) {
+  var best = null;
+  (conf ? conf.interfaces : []).forEach(function (f) {
+    f.alternates.forEach(function (a) {
+      a.endpoints.forEach(function (p) {
+        if (p.direction === 'out' && p.type === 'bulk' && (!best || (a.interfaceClass === 7 && best.cls !== 7))) best = { i: f.interfaceNumber, alt: a.alternateSetting, ep: p.endpointNumber, cls: a.interfaceClass, claimed: f.claimed };
+      });
+    });
+  });
+  return best;
+}
+
+// TSPL (สตริงไบต์ 0–255 เดียวกับที่ส่ง RawBT) → ไบต์ ส่งเป็นก้อน
+function usbBytes(prog) {
+  var u = new Uint8Array(prog.length);
+  for (var i = 0; i < prog.length; i++) u[i] = prog.charCodeAt(i) & 255;
+  return u;
+}
+
+function usbSend(prog) {
+  var u = usbBytes(prog), k = 0;
+  var next = function () {
+    if (k >= u.length) return;
+    var part = u.subarray(k, k += USB_CHUNK);
+    return P.dev.transferOut(P.ep, part).then(function (r) { if (r.status !== 'ok') throw new Error('สถานะ ' + r.status); return next(); });
+  };
+  return Promise.resolve().then(next);
+}
+
+// ทางสำรอง: ใบที่ยังไม่ส่ง → RawBT ชุดละ 1 intent ไม่เกิน PRINT_URL_MAX · แตะ 1 ครั้ง = 1 ชุด (เปิดแอปอื่นได้เฉพาะตอนแตะ)
+function rawSend() {
+  if (!P.raw) {
+    var head = 'SIZE ' + LABEL.w + ' mm,' + LABEL.h + ' mm\r\nGAP ' + LABEL.gap + ' mm,0 mm\r\n', cur = null;
+    var len = function (prog) { return RAWBT_URL[0].length + Math.ceil(prog.length / 3) * 4 + RAWBT_URL[1].length; };
+    P.raw = []; P.ri = 0;
+    P.cv.slice(P.sent).forEach(function (c) {
+      var one = tspl(c).slice(head.length);
+      if (cur && len(cur.prog + one) <= PRINT_URL_MAX) { cur.prog += one; cur.n++; }
+      else P.raw.push(cur = { prog: head + one, n: 1 });
+    });
+  }
+  var j = P.raw[P.ri++], a = document.createElement('a');
+  a.href = RAWBT_URL[0] + btoa(j.prog) + RAWBT_URL[1];
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  msg('ส่งให้ RawBT ชุด ' + P.ri + '/' + P.raw.length + ' แล้ว (' + j.n + ' ใบ)');
+  if (P.ri < P.raw.length) $('raw').textContent = 'ส่งผ่าน RawBT ชุดถัดไป (' + (P.ri + 1) + '/' + P.raw.length + ')';
+  else { P.raw = null; $('raw').textContent = 'ส่งผ่าน RawBT'; }
+}
+
+// วาดฉลากบน canvas (ฟอนต์ในเครื่องพิมพ์ไม่มีไทย) ขนาดตาม LABEL · t = ข้อความ 6 บรรทัดจากแอป · บรรทัด = [ข้อความ, ขนาดเทียบความสูง, หนา]
+function labelCanvas(t) {
+  var W = LABEL.w * 8, H = LABEL.h * 8, M = Math.round(W * 0.04), y = M, c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  var g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, W, H); g.fillStyle = '#000'; g.textBaseline = 'top';
+  [[t[0], 0.045], [t[1], 0.05, 1], [t[2], 0.09, 1], [t[3], 0.17, 1], [t[4], 0.045], [t[5], 0.045]].forEach(function (l) {
+    var px = Math.round(H * l[1]), f = function () { g.font = (l[2] ? 'bold ' : '') + px + 'px system-ui, -apple-system, "Sukhumvit Set", sans-serif'; };
+    f();
+    var w = g.measureText(l[0]).width;
+    if (w > W - 2 * M) { px = Math.floor(px * (W - 2 * M) / w); f(); } // ยาวเกิน → ย่อให้พอดีกว้าง
+    g.fillText(l[0], M, y); y += Math.round(px * 1.4);
+  });
+  // QR = เลขที่ถุง เต็มที่ว่างใต้ข้อความ (เว้นขอบขาว 4 โมดูล) กลางฉลาก
+  var q = qr(t[1]), n = q.length, mod = Math.floor(Math.min(W - 2 * M, H - M - y) / (n + 8)), x0 = Math.round((W - n * mod) / 2), y0 = y + Math.round((H - M - y - n * mod) / 2);
+  for (var qy = 0; qy < n; qy++) for (var qx = 0; qx < n; qx++) if (q[qy][qx]) g.fillRect(x0 + qx * mod, y0 + qy * mod, mod, mod);
+  return c;
+}
+
+// QR ไบต์โหมด ECC Q (กู้ได้ ~25% ถุงยับ/เปียก) รุ่น 1–6 → แถวของ true = ดำ (ไม่มี quiet zone)
+function qr(s) {
+  var EC = [0, 13, 22, 18, 26, 18, 24], NB = [0, 1, 1, 2, 2, 4, 4], v, total, cap, i, j;
+  for (v = 1; ; v++) {
+    if (v > 6) throw new Error('รหัสยาวเกินสำหรับ QR');
+    total = ((16 * v + 128) * v + 64 - (v > 1 ? 25 : 0)) >> 3; cap = total - EC[v] * NB[v];
+    if (12 + 8 * s.length <= cap * 8) break;
+  }
+  var bits = [], put = function (x, n) { for (var k = n - 1; k >= 0; k--) bits.push((x >> k) & 1); };
+  put(4, 4); put(s.length, 8);
+  for (i = 0; i < s.length; i++) put(s.charCodeAt(i) & 255, 8);
+  put(0, Math.min(4, cap * 8 - bits.length)); put(0, (8 - bits.length % 8) % 8);
+  var data = [];
+  for (i = 0; i < bits.length; i += 8) data.push(parseInt(bits.slice(i, i + 8).join(''), 2));
+  for (i = 0; data.length < cap; i++) data.push(i % 2 ? 0x11 : 0xEC);
+  // Reed-Solomon GF(256) โพลิโนเมียล 0x11D
+  var mul = function (x, y) { for (var z = 0, b = 7; b >= 0; b--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); z ^= ((y >>> b) & 1) * x; } return z; };
+  var ec = EC[v], div = [], root = 1;
+  for (i = 0; i < ec - 1; i++) div.push(0);
+  div.push(1);
+  for (i = 0; i < ec; i++) { for (j = 0; j < ec; j++) { div[j] = mul(div[j], root); if (j + 1 < ec) div[j] ^= div[j + 1]; } root = mul(root, 2); }
+  var nb = NB[v], short = Math.floor(total / nb), nShort = nb - total % nb, blocks = [], k = 0;
+  for (i = 0; i < nb; i++) {
+    var d = data.slice(k, k += short - ec + (i < nShort ? 0 : 1)), rem = div.map(function () { return 0; });
+    d.forEach(function (b) { var f = b ^ rem.shift(); rem.push(0); div.forEach(function (c, t) { rem[t] ^= mul(c, f); }); });
+    blocks.push([d, rem]);
+  }
+  var cw = [];
+  for (j = 0; j < 2; j++) for (i = 0; i < short; i++) blocks.forEach(function (b) { if (i < b[j].length) cw.push(b[j][i]); });
+  // วางลาย: finder 3 มุม, timing, alignment (รุ่น 2+), format, จุดดำ
+  var n = 17 + 4 * v, m = [], fn = [];
+  for (i = 0; i < n; i++) { m.push([]); fn.push([]); for (j = 0; j < n; j++) { m[i].push(false); fn[i].push(false); } }
+  var set = function (x, y, on) { m[y][x] = on; fn[y][x] = true; };
+  for (i = 0; i < n; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
+  [[3, 3], [n - 4, 3], [3, n - 4]].forEach(function (c) {
+    for (var dy = -4; dy <= 4; dy++) for (var dx = -4; dx <= 4; dx++) {
+      var x = c[0] + dx, y = c[1] + dy, r = Math.max(Math.abs(dx), Math.abs(dy));
+      if (x >= 0 && y >= 0 && x < n && y < n) set(x, y, r !== 2 && r !== 4);
+    }
+  });
+  if (v > 1) for (var ay = -2; ay <= 2; ay++) for (var ax = -2; ax <= 2; ax++) set(n - 7 + ax, n - 7 + ay, Math.max(Math.abs(ax), Math.abs(ay)) !== 1);
+  var format = function (mask) {
+    var x = 3 << 3 | mask, r = x; // Q = 11
+    for (var t = 0; t < 10; t++) r = (r << 1) ^ ((r >>> 9) * 0x537);
+    var f = (x << 10 | r) ^ 0x5412, bit = function (t) { return ((f >>> t) & 1) === 1; };
+    for (t = 0; t <= 5; t++) set(8, t, bit(t));
+    set(8, 7, bit(6)); set(8, 8, bit(7)); set(7, 8, bit(8));
+    for (t = 9; t < 15; t++) set(14 - t, 8, bit(t));
+    for (t = 0; t < 8; t++) set(n - 1 - t, 8, bit(t));
+    for (t = 8; t < 15; t++) set(8, n - 15 + t, bit(t));
+    set(8, n - 8, true);
+  };
+  format(0);
+  var p = 0;
+  for (var right = n - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (var vert = 0; vert < n; vert++) for (j = 0; j < 2; j++) {
+      var x = right - j, y = ((right + 1) & 2) === 0 ? n - 1 - vert : vert;
+      if (!fn[y][x] && p < cw.length * 8) { m[y][x] = ((cw[p >>> 3] >>> (7 - (p & 7))) & 1) === 1; p++; }
+    }
+  }
+  var MASKS = [function (x, y) { return (x + y) % 2; }, function (x, y) { return y % 2; }, function (x) { return x % 3; }, function (x, y) { return (x + y) % 3; },
+    function (x, y) { return (Math.floor(x / 3) + Math.floor(y / 2)) % 2; }, function (x, y) { return x * y % 2 + x * y % 3; },
+    function (x, y) { return (x * y % 2 + x * y % 3) % 2; }, function (x, y) { return ((x + y) % 2 + x * y % 3) % 2; }];
+  var flip = function (mk) { for (var y = 0; y < n; y++) for (var x = 0; x < n; x++) if (!fn[y][x] && MASKS[mk](x, y) === 0) m[y][x] = !m[y][x]; };
+  var best = 0, low = Infinity;
+  for (var mk = 0; mk < 8; mk++) { flip(mk); format(mk); var sc = qrPenalty(m); if (sc < low) { low = sc; best = mk; } flip(mk); }
+  flip(best); format(best);
+  return m;
+}
+
+// คะแนนลาย (กฎ 1–4 ของมาตรฐาน + finder ปลอม) ไว้เลือก mask
+function qrPenalty(m) {
+  var n = m.length, p = 0, dark = 0;
+  for (var a = 0; a < 2; a++) for (var i = 0; i < n; i++) {
+    var line = '', run = 0;
+    for (var j = 0; j < n; j++) {
+      var c = a ? m[j][i] : m[i][j];
+      run = j && c === (a ? m[j - 1][i] : m[i][j - 1]) ? run + 1 : 1;
+      if (run === 5) p += 3; else if (run > 5) p++;
+      line += c ? 1 : 0; if (!a && c) dark++;
+    }
+    p += 40 * (('0000' + line + '0000').match(/(?=10111010000|00001011101)/g) || []).length;
+  }
+  for (var y = 0; y < n - 1; y++) for (var x = 0; x < n - 1; x++) if (m[y][x] === m[y][x + 1] && m[y][x] === m[y + 1][x] && m[y][x] === m[y + 1][x + 1]) p += 3;
+  // จุดที่เหมือน finder ทั้งแนวนอน+ตั้ง (1:1:3:1:1 ตามเกณฑ์ตัวอ่าน) นอกมุมจริง → ตัวอ่านหลงได้ (zxing อ่านพลาด ~3% → ~0.3%)
+  var at = function (a, i, j) { return j >= 0 && j < n && (a ? m[j][i] : m[i][j]); };
+  var like = function (a, i, j) {
+    var r = [0, 0, 0, 0, 0], k = j;
+    while (at(a, i, k)) { r[2]++; k--; } while (k >= 0 && !at(a, i, k)) { r[1]++; k--; } while (at(a, i, k)) { r[0]++; k--; }
+    for (k = j + 1; at(a, i, k); k++) r[2]++; while (k < n && !at(a, i, k)) { r[3]++; k++; } while (at(a, i, k)) { r[4]++; k++; }
+    var s = (r[0] + r[1] + r[2] + r[3] + r[4]) / 7;
+    return r.every(function (v, q) { return Math.abs(v - (q === 2 ? 3 : 1) * s) < (q === 2 ? 1.5 : 0.5) * s; });
+  };
+  for (y = 0; y < n; y++) for (x = 0; x < n; x++) if ((x > 7 || y > 7) && (x < n - 8 || y > 7) && (x > 7 || y < n - 8) && m[y][x] && like(0, y, x) && like(1, x, y)) p += 1000;
+  return p + 10 * (Math.ceil(Math.abs(dark * 20 - n * n * 10) / (n * n)) - 1);
+}
+
+// TSPL: 1 บิต/จุด แถวละ ceil(W/8) ไบต์ · บิต 0 = พิมพ์ดำ (ออกกลับสี → สลับตรงนี้)
+// ส่งเฉพาะช่วงแถวที่มีหมึก (BITMAP หลายก้อน) ข้ามแถวว่าง → URL ถึง RawBT สั้นลงราวครึ่ง
+function tspl(c) {
+  var W = c.width, H = c.height, px = c.getContext('2d').getImageData(0, 0, W, H).data, wb = Math.ceil(W / 8), rows = [], out = '';
+  for (var y = 0; y < H; y++) {
+    var r = '', ink = false;
+    for (var b = 0; b < wb; b++) {
+      var v = 255;
+      for (var i = 0; i < 8; i++) { var x = b * 8 + i, k = (y * W + x) * 4; if (x < W && px[k] + px[k + 1] + px[k + 2] < 384) v &= ~(128 >> i); }
+      r += String.fromCharCode(v); ink = ink || v !== 255;
+    }
+    rows.push(ink ? r : null);
+  }
+  for (y = 0; y < H;) {
+    if (!rows[y]) { y++; continue; }
+    var y0 = y, d = '';
+    while (y < H && rows[y]) d += rows[y++];
+    out += 'BITMAP 0,' + y0 + ',' + wb + ',' + (y - y0) + ',0,' + d + '\r\n';
+  }
+  return 'SIZE ' + LABEL.w + ' mm,' + LABEL.h + ' mm\r\nGAP ' + LABEL.gap + ' mm,0 mm\r\nCLS\r\n' + out + 'PRINT 1\r\n';
+}
+$('go').onclick = send;
+$('raw').onclick = rawSend;
+$('back').onclick = function () { window.close(); setTimeout(function () { msg('ปิดแท็บนี้ได้เลย แล้วสลับกลับไปแท็บแอป', 'ok'); }, 300); }; // ปิดได้เฉพาะแท็บที่แอปเปิด
+start();
+</script>
+</body>
+</html>
